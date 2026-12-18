@@ -25,6 +25,7 @@
 #include "dxil_arithmetic.hpp"
 #include "dxil_common.hpp"
 #include "opcodes/converter_impl.hpp"
+#include <string.h>
 
 namespace dxil_spv
 {
@@ -195,6 +196,119 @@ bool emit_dxil_std450_unary_instruction(GLSLstd450 opcode, Converter::Impl &impl
 
 	impl.add(op);
 	impl.decorate_relaxed_precision(instruction->getType(), op->id, false);
+	return true;
+}
+
+static float float_from_bits(uint32_t bits)
+{
+	float f;
+	memcpy(&f, &bits, sizeof(f));
+	return f;
+}
+
+bool emit_dxil_atan_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Inline sequence matching native NVIDIA D3D12 atanf bits on all 4096 reference inputs
+	// and the 65536-input full-range set. Source: driver-lab/stress/castq/atan/RESULTS.md
+	// and shaders/fuel_atan.comp (CUDA libdevice __nv_atanf core + FastTwoSum pi/2).
+	// Only f32 gets this path; half/double keep GLSL.std.450 Atan.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Atan, impl, instruction);
+
+	auto &builder = impl.builder();
+	if (!impl.glsl_std450_ext)
+		impl.glsl_std450_ext = builder.import("GLSL.std.450");
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id uint_type = builder.makeUintType(32);
+	spv::Id a = impl.get_id_for_value(instruction->getOperand(1));
+
+	// GLSL `precise` maps to NoContraction on every float arithmetic result.
+	auto binop = [&](spv::Op op, spv::Id lhs, spv::Id rhs, bool no_contraction) -> spv::Id {
+		Operation *res = impl.allocate(op, float_type);
+		res->add_ids({ lhs, rhs });
+		impl.add(res);
+		if (no_contraction)
+			builder.addDecoration(res->id, spv::DecorationNoContraction);
+		return res->id;
+	};
+	auto fma = [&](spv::Id x, spv::Id y, spv::Id z) -> spv::Id {
+		Operation *res = impl.allocate(spv::OpExtInst, float_type);
+		res->add_id(impl.glsl_std450_ext);
+		res->add_literal(GLSLstd450Fma);
+		res->add_ids({ x, y, z });
+		impl.add(res);
+		return res->id;
+	};
+	auto fsel = [&](spv::Id cond, spv::Id if_true, spv::Id if_false) -> spv::Id {
+		Operation *res = impl.allocate(spv::OpSelect, float_type);
+		res->add_ids({ cond, if_true, if_false });
+		impl.add(res);
+		return res->id;
+	};
+	auto fcmp = [&](spv::Op op, spv::Id lhs, spv::Id rhs) -> spv::Id {
+		Operation *res = impl.allocate(op, builder.makeBoolType());
+		res->add_ids({ lhs, rhs });
+		impl.add(res);
+		return res->id;
+	};
+
+	Operation *abs_op = impl.allocate(spv::OpExtInst, float_type);
+	abs_op->add_id(impl.glsl_std450_ext);
+	abs_op->add_literal(GLSLstd450FAbs);
+	abs_op->add_id(a);
+	impl.add(abs_op);
+	spv::Id t = abs_op->id;
+
+	spv::Id one = builder.makeFloatConstant(1.0f);
+	spv::Id gt = fcmp(spv::OpFOrdGreaterThan, t, one);
+	spv::Id r = fsel(gt, binop(spv::OpFDiv, one, t, true), t);
+	spv::Id s = binop(spv::OpFMul, r, r, true);
+
+	// Exact float32 bit patterns: coefficients from fuel_atan.comp / CUDA libdevice __nv_atanf.
+	spv::Id p0 = fma(builder.makeFloatConstant(float_from_bits(0x3b2090aau)), s,
+	                 builder.makeFloatConstant(float_from_bits(0xbc6be14fu)));
+	spv::Id p1 = fma(p0, s, builder.makeFloatConstant(float_from_bits(0x3d23397eu)));
+	spv::Id p2 = fma(p1, s, builder.makeFloatConstant(float_from_bits(0xbd948a7au)));
+	spv::Id p3 = fma(p2, s, builder.makeFloatConstant(float_from_bits(0x3dd76b21u)));
+	spv::Id p4 = fma(p3, s, builder.makeFloatConstant(float_from_bits(0xbe111e88u)));
+	spv::Id p5 = fma(p4, s, builder.makeFloatConstant(float_from_bits(0x3e4caf60u)));
+	spv::Id p6 = fma(p5, s, builder.makeFloatConstant(float_from_bits(0xbeaaaa27u)));
+	spv::Id ps = binop(spv::OpFMul, p6, s, true);
+	spv::Id res0 = fma(ps, r, r);
+
+	// FastTwoSum pi/2 compensation; both sides of the select are pure so bit-identical.
+	spv::Id p2hi = builder.makeFloatConstant(float_from_bits(0x3fc90fdbu));
+	spv::Id p2lo = builder.makeFloatConstant(float_from_bits(0xb33bbd2eu));
+	spv::Id hi = binop(spv::OpFSub, p2hi, res0, true);
+	spv::Id err = binop(spv::OpFSub, binop(spv::OpFSub, p2hi, hi, true), res0, true);
+	spv::Id res_gt = binop(spv::OpFAdd, hi, binop(spv::OpFAdd, err, p2lo, true), true);
+	spv::Id res = fsel(gt, res_gt, res0);
+
+	// Sign copy guarded by t <= +inf so NaN passes through unchanged.
+	spv::Id le_inf = fcmp(spv::OpFOrdLessThanEqual, t, builder.makeFloatConstant(float_from_bits(0x7f800000u)));
+	Operation *res_bits_op = impl.allocate(spv::OpBitcast, uint_type);
+	res_bits_op->add_id(res);
+	impl.add(res_bits_op);
+	Operation *abs_bits_op = impl.allocate(spv::OpBitwiseAnd, uint_type);
+	abs_bits_op->add_ids({ res_bits_op->id, builder.makeUintConstant(0x7fffffffu) });
+	impl.add(abs_bits_op);
+	Operation *a_bits_op = impl.allocate(spv::OpBitcast, uint_type);
+	a_bits_op->add_id(a);
+	impl.add(a_bits_op);
+	Operation *sign_bits_op = impl.allocate(spv::OpBitwiseAnd, uint_type);
+	sign_bits_op->add_ids({ a_bits_op->id, builder.makeUintConstant(0x80000000u) });
+	impl.add(sign_bits_op);
+	Operation *signed_bits_op = impl.allocate(spv::OpBitwiseOr, uint_type);
+	signed_bits_op->add_ids({ abs_bits_op->id, sign_bits_op->id });
+	impl.add(signed_bits_op);
+	Operation *signed_res_op = impl.allocate(spv::OpBitcast, float_type);
+	signed_res_op->add_id(signed_bits_op->id);
+	impl.add(signed_res_op);
+
+	Operation *out_op = impl.allocate(spv::OpSelect, instruction);
+	out_op->add_ids({ le_inf, signed_res_op->id, res });
+	impl.add(out_op);
 	return true;
 }
 

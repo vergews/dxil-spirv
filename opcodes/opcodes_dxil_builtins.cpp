@@ -108,7 +108,7 @@ struct DXILDispatcher
 		OP(Tan) = std450_unary_dispatch<GLSLstd450Tan>;
 		OP(Acos) = std450_unary_dispatch<GLSLstd450Acos>;
 		OP(Asin) = std450_unary_dispatch<GLSLstd450Asin>;
-		OP(Atan) = std450_unary_dispatch<GLSLstd450Atan>;
+		OP(Atan) = emit_dxil_atan_nv_instruction;
 		OP(Hcos) = std450_unary_dispatch<GLSLstd450Cosh>;
 		OP(Hsin) = std450_unary_dispatch<GLSLstd450Sinh>;
 		OP(Htan) = std450_unary_dispatch<GLSLstd450Tanh>;
