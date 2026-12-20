@@ -37,6 +37,10 @@ bool emit_find_high_bit_instruction(GLSLstd450 opcode, Converter::Impl &impl, co
 
 bool emit_dxil_unary_instruction(spv::Op opcode, Converter::Impl &impl, const llvm::CallInst *instruction);
 bool emit_dxil_atan_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+bool emit_dxil_asin_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+bool emit_dxil_acos_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+bool emit_dxil_sinh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+bool emit_dxil_cosh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
 bool emit_dxil_std450_unary_instruction(GLSLstd450 opcode, Converter::Impl &impl, const llvm::CallInst *instruction);
 bool emit_dxil_std450_binary_instruction(GLSLstd450 opcode, Converter::Impl &impl, const llvm::CallInst *instruction);
 bool emit_dxil_std450_trinary_instruction(GLSLstd450 opcode, Converter::Impl &impl, const llvm::CallInst *instruction);

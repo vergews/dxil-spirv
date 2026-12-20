@@ -328,6 +328,369 @@ bool emit_dxil_atan_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	return true;
 }
 
+namespace
+{
+struct NVFloatOps
+{
+	Converter::Impl &impl;
+	spv::Builder &builder;
+	spv::Id float_type;
+	spv::Id uint_type;
+
+	NVFloatOps(Converter::Impl &impl_, spv::Id float_type_)
+		: impl(impl_), builder(impl_.builder()), float_type(float_type_), uint_type(builder.makeUintType(32))
+	{
+		if (!impl.glsl_std450_ext)
+			impl.glsl_std450_ext = builder.import("GLSL.std.450");
+	}
+
+	spv::Id fconst(uint32_t bits) { return builder.makeFloatConstant(float_from_bits(bits)); }
+	spv::Id uconst(uint32_t value) { return builder.makeUintConstant(value); }
+
+	spv::Id binop(spv::Op op, spv::Id lhs, spv::Id rhs)
+	{
+		Operation *res = impl.allocate(op, float_type);
+		res->add_ids({ lhs, rhs });
+		impl.add(res);
+		builder.addDecoration(res->id, spv::DecorationNoContraction);
+		return res->id;
+	}
+
+	spv::Id fneg(spv::Id x)
+	{
+		Operation *res = impl.allocate(spv::OpFNegate, float_type);
+		res->add_id(x);
+		impl.add(res);
+		builder.addDecoration(res->id, spv::DecorationNoContraction);
+		return res->id;
+	}
+
+	spv::Id fma(spv::Id x, spv::Id y, spv::Id z)
+	{
+		Operation *res = impl.allocate(spv::OpExtInst, float_type);
+		res->add_id(impl.glsl_std450_ext);
+		res->add_literal(GLSLstd450Fma);
+		res->add_ids({ x, y, z });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id unary_ext(GLSLstd450 opcode, spv::Id x)
+	{
+		Operation *res = impl.allocate(spv::OpExtInst, float_type);
+		res->add_id(impl.glsl_std450_ext);
+		res->add_literal(opcode);
+		res->add_id(x);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id select(spv::Id cond, spv::Id if_true, spv::Id if_false)
+	{
+		Operation *res = impl.allocate(spv::OpSelect, float_type);
+		res->add_ids({ cond, if_true, if_false });
+		impl.add(res);
+		return res->id;
+	}
+
+	void select_result(const llvm::CallInst *instruction, spv::Id cond, spv::Id if_true, spv::Id if_false)
+	{
+		Operation *res = impl.allocate(spv::OpSelect, instruction);
+		res->add_ids({ cond, if_true, if_false });
+		impl.add(res);
+	}
+
+	spv::Id cmp(spv::Op op, spv::Id lhs, spv::Id rhs)
+	{
+		Operation *res = impl.allocate(op, builder.makeBoolType());
+		res->add_ids({ lhs, rhs });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id lognot(spv::Id cond)
+	{
+		Operation *res = impl.allocate(spv::OpLogicalNot, builder.makeBoolType());
+		res->add_id(cond);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id to_uint(spv::Id x)
+	{
+		Operation *res = impl.allocate(spv::OpBitcast, uint_type);
+		res->add_id(x);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id to_float(spv::Id x)
+	{
+		Operation *res = impl.allocate(spv::OpBitcast, float_type);
+		res->add_id(x);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id and_const(spv::Id x, uint32_t mask)
+	{
+		Operation *res = impl.allocate(spv::OpBitwiseAnd, uint_type);
+		res->add_ids({ x, uconst(mask) });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id or_const(spv::Id x, uint32_t value)
+	{
+		Operation *res = impl.allocate(spv::OpBitwiseOr, uint_type);
+		res->add_ids({ x, uconst(value) });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id or_ids(spv::Id x, spv::Id y)
+	{
+		Operation *res = impl.allocate(spv::OpBitwiseOr, uint_type);
+		res->add_ids({ x, y });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id shl_const(spv::Id x, uint32_t shift)
+	{
+		Operation *res = impl.allocate(spv::OpShiftLeftLogical, uint_type);
+		res->add_ids({ x, uconst(shift) });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id abs_bits(spv::Id x) { return to_float(and_const(to_uint(x), 0x7fffffffu)); }
+};
+} // namespace
+
+bool emit_dxil_asin_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Inline sequence matching CUDA libdevice __nv_asinf / native NVIDIA D3D12 Asin.
+	// Source: driver-lab/stress/castq/i32/nv/fuel_asinf.comp (verified bit-exact on RTX 2080 Ti).
+	// GLSL:
+	//   t = absbits(a); f3 = fma(t, -0.5, 0.5); f4 = inversesqrt(f3);
+	//   f5 = f4*f3; f6 = f4*(-0.5); f7 = fma(f5, f6, 0.5); f8 = fma(f5, f7, f5);
+	//   f9 = (t==1) ? 0 : f8; p3 = t > 0.56; f10 = p3 ? f9 : t;
+	//   f11 = f10*f10; f12..f15 = Horner fma; f16 = f11*f15; f17 = fma(f16, f10, f10);
+	//   f18 = f17*(-2); fS = fma_hi + f18; fZ = fS - fma_hi; fE = f18 - fZ;
+	//   fT = fE + fma_lo; f20 = fS + fT; f21 = p3 ? f20 : f17;
+	//   p4 = (f21 == f21); f22 = bits(f21) | sign(a); f23 = p4 ? f22 : f21;
+	//   result = (bits(t) < 0x00800000) ? a : f23;
+	// Only f32 gets this path; half/double keep GLSL.std.450 Asin.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Asin, impl, instruction);
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id a = impl.get_id_for_value(instruction->getOperand(1));
+	NVFloatOps op(impl, float_type);
+
+	spv::Id t = op.abs_bits(a);
+	spv::Id f3 = op.fma(t, op.fconst(0xbf000000u), op.fconst(0x3f000000u));
+	spv::Id f4 = op.unary_ext(GLSLstd450InverseSqrt, f3);
+	spv::Id f5 = op.binop(spv::OpFMul, f4, f3);
+	spv::Id f6 = op.binop(spv::OpFMul, f4, op.fconst(0xbf000000u));
+	spv::Id f7 = op.fma(f5, f6, op.fconst(0x3f000000u));
+	spv::Id f8 = op.fma(f5, f7, f5);
+	spv::Id p2 = op.cmp(spv::OpFOrdEqual, t, op.fconst(0x3f800000u));
+	spv::Id f9 = op.select(p2, op.fconst(0x00000000u), f8);
+	spv::Id p3 = op.cmp(spv::OpFOrdGreaterThan, t, op.fconst(0x3f0f5c29u));
+	spv::Id f10 = op.select(p3, f9, t);
+	spv::Id f11 = op.binop(spv::OpFMul, f10, f10);
+	spv::Id f12 = op.fma(f11, op.fconst(0x3d4dd2f7u), op.fconst(0x3c99ca97u));
+	spv::Id f13 = op.fma(f12, f11, op.fconst(0x3d3f90e8u));
+	spv::Id f14 = op.fma(f13, f11, op.fconst(0x3d993ccfu));
+	spv::Id f15 = op.fma(f14, f11, op.fconst(0x3e2aac04u));
+	spv::Id f16 = op.binop(spv::OpFMul, f11, f15);
+	spv::Id f17 = op.fma(f16, f10, f10);
+	spv::Id f18 = op.binop(spv::OpFMul, f17, op.fconst(0xc0000000u));
+
+	// PTX fma.rn.f32(f20, 0f3F6EE581, 0f3FD774EB, f18): exact product is
+	// 0x3fc90fdb + 0xb33bbd2a. NVIDIA's Vulkan compiler folds const*const to
+	// 0x3fc90fdb, so add the low part with FastTwoSum (|f18| < pi/2).
+	spv::Id p2hi = op.fconst(0x3fc90fdbu);
+	spv::Id fS = op.binop(spv::OpFAdd, p2hi, f18);
+	spv::Id fZ = op.binop(spv::OpFSub, fS, p2hi);
+	spv::Id fE = op.binop(spv::OpFSub, f18, fZ);
+	spv::Id fT = op.binop(spv::OpFAdd, fE, op.fconst(0xb33bbd2au));
+	spv::Id f20 = op.binop(spv::OpFAdd, fS, fT);
+	spv::Id f21 = op.select(p3, f20, f17);
+
+	// PTX setp.num: true when both operands are numbers (not NaN).
+	spv::Id p4 = op.cmp(spv::OpFOrdEqual, f21, f21);
+	spv::Id f22 = op.to_float(op.or_ids(op.to_uint(f21), op.and_const(op.to_uint(a), 0x80000000u)));
+	spv::Id f23 = op.select(p4, f22, f21);
+	// Subnormals/zero return a exactly; NVIDIA Vulkan FP ops flush denormals.
+	spv::Id sub = op.cmp(spv::OpULessThan, op.to_uint(t), op.uconst(0x00800000u));
+	op.select_result(instruction, sub, a, f23);
+	return true;
+}
+
+bool emit_dxil_acos_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Inline sequence matching CUDA libdevice __nv_acosf / native NVIDIA D3D12 Acos.
+	// Source: driver-lab/stress/castq/i32/nv/fuel_acosf.comp (verified bit-exact on RTX 2080 Ti).
+	// GLSL:
+	//   t = absbits(a); f3 = fma(t, -0.5, 0.5); f4 = inversesqrt(f3);
+	//   f5 = f3*f4; f6 = f4*(-0.5); f7 = fma(f5, f6, 0.5); f8 = fma(f5, f7, f5);
+	//   f9 = (t==1) ? 0 : f8; p3 = t > 0.56; f10 = p3 ? f9 : t;
+	//   f11 = bits(f10) | sign(a); f12 = f11*f11; f13..f17 = Horner fma;
+	//   f18 = f12*f17; f19 = fma(f18, f11, f11); f20 = -f19; f21 = p3 ? f19 : f20;
+	//   fS = fma_hi + f21; fZ = fS - fma_hi; fE = f21 - fZ; fT = fE + fma_lo; f23 = fS + fT;
+	//   p4 = a > 0.56; f24 = p4 ? f19 : f23; f25 = f24 + f24; result = p3 ? f25 : f24;
+	// Only f32 gets this path; half/double keep GLSL.std.450 Acos.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Acos, impl, instruction);
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id a = impl.get_id_for_value(instruction->getOperand(1));
+	NVFloatOps op(impl, float_type);
+
+	spv::Id t = op.abs_bits(a);
+	spv::Id f3 = op.fma(t, op.fconst(0xbf000000u), op.fconst(0x3f000000u));
+	spv::Id f4 = op.unary_ext(GLSLstd450InverseSqrt, f3);
+	spv::Id f5 = op.binop(spv::OpFMul, f3, f4);
+	spv::Id f6 = op.binop(spv::OpFMul, f4, op.fconst(0xbf000000u));
+	spv::Id f7 = op.fma(f5, f6, op.fconst(0x3f000000u));
+	spv::Id f8 = op.fma(f5, f7, f5);
+	spv::Id p2 = op.cmp(spv::OpFOrdEqual, t, op.fconst(0x3f800000u));
+	spv::Id f9 = op.select(p2, op.fconst(0x00000000u), f8);
+	spv::Id p3 = op.cmp(spv::OpFOrdGreaterThan, t, op.fconst(0x3f0f5c29u));
+	spv::Id f10 = op.select(p3, f9, t);
+	spv::Id f11 = op.to_float(op.or_ids(op.to_uint(f10), op.and_const(op.to_uint(a), 0x80000000u)));
+	spv::Id f12 = op.binop(spv::OpFMul, f11, f11);
+	spv::Id f13 = op.fma(f12, op.fconst(0x3d10ecefu), op.fconst(0x3c8b1abbu));
+	spv::Id f14 = op.fma(f13, f12, op.fconst(0x3cfc028cu));
+	spv::Id f15 = op.fma(f14, f12, op.fconst(0x3d372139u));
+	spv::Id f16 = op.fma(f15, f12, op.fconst(0x3d9993dbu));
+	spv::Id f17 = op.fma(f16, f12, op.fconst(0x3e2aaac6u));
+	spv::Id f18 = op.binop(spv::OpFMul, f12, f17);
+	spv::Id f19 = op.fma(f18, f11, f11);
+	spv::Id f20 = op.fneg(f19);
+	spv::Id f21 = op.select(p3, f19, f20);
+
+	// PTX fma.rn.f32(f23, 0f3F6EE581, 0f3FD774EB, f21): exact product is
+	// 0x3fc90fdb + 0xb33bbd2a. NVIDIA's Vulkan compiler folds const*const to
+	// 0x3fc90fdb, so add the low part with FastTwoSum (|f21| < 0.6 < pi/2).
+	spv::Id p2hi = op.fconst(0x3fc90fdbu);
+	spv::Id fS = op.binop(spv::OpFAdd, p2hi, f21);
+	spv::Id fZ = op.binop(spv::OpFSub, fS, p2hi);
+	spv::Id fE = op.binop(spv::OpFSub, f21, fZ);
+	spv::Id fT = op.binop(spv::OpFAdd, fE, op.fconst(0xb33bbd2au));
+	spv::Id f23 = op.binop(spv::OpFAdd, fS, fT);
+
+	spv::Id p4 = op.cmp(spv::OpFOrdGreaterThan, a, op.fconst(0x3f0f5c29u));
+	spv::Id f24 = op.select(p4, f19, f23);
+	spv::Id f25 = op.binop(spv::OpFAdd, f24, f24);
+	op.select_result(instruction, p3, f25, f24);
+	return true;
+}
+
+bool emit_dxil_sinh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Inline sequence matching CUDA libdevice __nv_sinhf / native NVIDIA D3D12 Hsin.
+	// Source: driver-lab/stress/castq/i32/nv/fuel_sinhf.comp (verified bit-exact on RTX 2080 Ti).
+	// GLSL:
+	//   t = absbits(a); small = !(t >= 1.0);
+	//   small: f24 = a*a; f25..f27 = Horner fma; f28 = f24*f27; f29 = fma(f28, a, a);
+	//          result = (bits(t) < 0x00800000) ? a : f29;
+	//   big:   f7 = t*log2e; f8 = trunc(f7); f9 = absbits(f8); p3 = f9 > 126;
+	//          f11 = p3 ? copysign(126, f8) : f8;
+	//          f12 = fma(f11, -ln2_hi, t); f13 = fma(f11, ln2_lo, f12); f14 = f13*log2e;
+	//          f15 = f11 + magic; f16 = bits(f15) << 23; f17 = exp2(f14); f18 = f17*f16;
+	//          f20 = 0.125/f18; f21 = -f20; f22 = fma(f18, 2, f21);
+	//          f23 = (t >= 90) ? inf : f22; result = bits(f23) | sign(a);
+	//   result = small ? small_result : big_result;
+	// Only f32 gets this path; half/double keep GLSL.std.450 Sinh.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Sinh, impl, instruction);
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id a = impl.get_id_for_value(instruction->getOperand(1));
+	NVFloatOps op(impl, float_type);
+
+	spv::Id t = op.abs_bits(a);
+	spv::Id ge = op.cmp(spv::OpFOrdGreaterThanEqual, t, op.fconst(0x3f800000u));
+	spv::Id small_cond = op.lognot(ge);
+
+	spv::Id f24 = op.binop(spv::OpFMul, a, a);
+	spv::Id f25 = op.fma(f24, op.fconst(0x363d0adau), op.fconst(0x394fff49u));
+	spv::Id f26 = op.fma(f25, f24, op.fconst(0x3c08889au));
+	spv::Id f27 = op.fma(f26, f24, op.fconst(0x3e2aaaabu));
+	spv::Id f28 = op.binop(spv::OpFMul, f24, f27);
+	spv::Id f29 = op.fma(f28, a, a);
+	// Subnormals/zero return a exactly; NVIDIA Vulkan FP ops flush denormals.
+	spv::Id sub = op.cmp(spv::OpULessThan, op.to_uint(t), op.uconst(0x00800000u));
+	spv::Id small_result = op.select(sub, a, f29);
+
+	spv::Id f7 = op.binop(spv::OpFMul, t, op.fconst(0x3fb8aa3bu));
+	spv::Id f8 = op.unary_ext(GLSLstd450Trunc, f7);
+	spv::Id f9 = op.abs_bits(f8);
+	spv::Id p3 = op.cmp(spv::OpFOrdGreaterThan, f9, op.fconst(0x42fc0000u));
+	spv::Id r8 = op.or_const(op.and_const(op.to_uint(f8), 0x80000000u), 0x42fc0000u);
+	spv::Id f11 = op.select(p3, op.to_float(r8), f8);
+	spv::Id f12 = op.fma(f11, op.fconst(0xbf317218u), t);
+	spv::Id f13 = op.fma(f11, op.fconst(0x3102e308u), f12);
+	spv::Id f14 = op.binop(spv::OpFMul, f13, op.fconst(0x3fb8aa3bu));
+	spv::Id f15 = op.binop(spv::OpFAdd, f11, op.fconst(0x4b40007du));
+	spv::Id f16 = op.to_float(op.shl_const(op.to_uint(f15), 23u));
+	spv::Id f17 = op.unary_ext(GLSLstd450Exp2, f14);
+	spv::Id f18 = op.binop(spv::OpFMul, f17, f16);
+	spv::Id f20 = op.binop(spv::OpFDiv, op.fconst(0x3e000000u), f18);
+	spv::Id f21 = op.fneg(f20);
+	spv::Id f22 = op.fma(f18, op.fconst(0x40000000u), f21);
+	spv::Id p4 = op.cmp(spv::OpFOrdGreaterThanEqual, t, op.fconst(0x42b40000u));
+	spv::Id f23 = op.select(p4, op.fconst(0x7f800000u), f22);
+	spv::Id big_result = op.to_float(op.or_ids(op.and_const(op.to_uint(a), 0x80000000u), op.to_uint(f23)));
+
+	op.select_result(instruction, small_cond, small_result, big_result);
+	return true;
+}
+
+bool emit_dxil_cosh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Inline sequence matching CUDA libdevice __nv_coshf / native NVIDIA D3D12 Hcos.
+	// Source: driver-lab/stress/castq/i32/nv/fuel_coshf.comp (verified bit-exact on RTX 2080 Ti).
+	// GLSL:
+	//   t = absbits(a); f4 = t*log2e; f5 = trunc(f4); f6 = absbits(f5); p1 = f6 > 126;
+	//   f8 = p1 ? copysign(126, f5) : f5;
+	//   f9 = fma(f8, -ln2_hi, t); f10 = fma(f8, ln2_lo, f9); f11 = f10*log2e;
+	//   f12 = f8 + magic; f13 = bits(f12) << 23; f14 = exp2(f11); f15 = f14*f13;
+	//   f17 = 0.125/f15; f18 = fma(f15, 2, f17);
+	//   result = (t >= 90) ? inf : f18;
+	// Only f32 gets this path; half/double keep GLSL.std.450 Cosh.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Cosh, impl, instruction);
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id a = impl.get_id_for_value(instruction->getOperand(1));
+	NVFloatOps op(impl, float_type);
+
+	spv::Id t = op.abs_bits(a);
+	spv::Id f4 = op.binop(spv::OpFMul, t, op.fconst(0x3fb8aa3bu));
+	spv::Id f5 = op.unary_ext(GLSLstd450Trunc, f4);
+	spv::Id f6 = op.abs_bits(f5);
+	spv::Id p1 = op.cmp(spv::OpFOrdGreaterThan, f6, op.fconst(0x42fc0000u));
+	spv::Id r3 = op.or_const(op.and_const(op.to_uint(f5), 0x80000000u), 0x42fc0000u);
+	spv::Id f8 = op.select(p1, op.to_float(r3), f5);
+	spv::Id f9 = op.fma(f8, op.fconst(0xbf317218u), t);
+	spv::Id f10 = op.fma(f8, op.fconst(0x3102e308u), f9);
+	spv::Id f11 = op.binop(spv::OpFMul, f10, op.fconst(0x3fb8aa3bu));
+	spv::Id f12 = op.binop(spv::OpFAdd, f8, op.fconst(0x4b40007du));
+	spv::Id f13 = op.to_float(op.shl_const(op.to_uint(f12), 23u));
+	spv::Id f14 = op.unary_ext(GLSLstd450Exp2, f11);
+	spv::Id f15 = op.binop(spv::OpFMul, f14, f13);
+	spv::Id f17 = op.binop(spv::OpFDiv, op.fconst(0x3e000000u), f15);
+	spv::Id f18 = op.fma(f15, op.fconst(0x40000000u), f17);
+	spv::Id p2 = op.cmp(spv::OpFOrdGreaterThanEqual, t, op.fconst(0x42b40000u));
+	op.select_result(instruction, p2, op.fconst(0x7f800000u), f18);
+	return true;
+}
+
 bool emit_dxil_unary_instruction(spv::Op opcode, Converter::Impl &impl, const llvm::CallInst *instruction)
 {
 	Operation *op = impl.allocate(opcode, instruction);
