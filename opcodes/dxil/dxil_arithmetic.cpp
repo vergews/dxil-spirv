@@ -468,6 +468,143 @@ struct NVFloatOps
 };
 } // namespace
 
+namespace
+{
+struct NVTanhOps
+{
+	Converter::Impl &impl;
+	spv::Builder &builder;
+	spv::Id float_type;
+	spv::Id bool_type;
+	spv::Id uint_type;
+	spv::Id int_type;
+	spv::Id uint64_type;
+	spv::Id glsl_ext;
+
+	NVTanhOps(Converter::Impl &impl_, spv::Id float_type_)
+	    : impl(impl_)
+	    , builder(impl_.builder())
+	    , float_type(float_type_)
+	    , bool_type(builder.makeBoolType())
+	    , uint_type(builder.makeUintType(32))
+	    , int_type(builder.makeIntType(32))
+	    , uint64_type(builder.makeUintType(64))
+	{
+		if (!impl.glsl_std450_ext)
+			impl.glsl_std450_ext = builder.import("GLSL.std.450");
+		glsl_ext = impl.glsl_std450_ext;
+	}
+
+	spv::Id u32(uint32_t v) { return builder.makeUintConstant(v); }
+	spv::Id i32(int32_t v) { return builder.makeIntConstant(v); }
+	spv::Id u64(uint64_t v) { return builder.makeUint64Constant(v); }
+
+	spv::Id binop(spv::Op op, spv::Id type, spv::Id lhs, spv::Id rhs)
+	{
+		Operation *res = impl.allocate(op, type);
+		res->add_ids({ lhs, rhs });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id unary(spv::Op op, spv::Id type, spv::Id x)
+	{
+		Operation *res = impl.allocate(op, type);
+		res->add_id(x);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id select(spv::Id type, spv::Id cond, spv::Id if_true, spv::Id if_false)
+	{
+		Operation *res = impl.allocate(spv::OpSelect, type);
+		res->add_ids({ cond, if_true, if_false });
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id cmp(spv::Op op, spv::Id lhs, spv::Id rhs)
+	{
+		return binop(op, bool_type, lhs, rhs);
+	}
+
+	spv::Id ext_inst(GLSLstd450 opcode, spv::Id type, spv::Id x)
+	{
+		Operation *res = impl.allocate(spv::OpExtInst, type);
+		res->add_id(glsl_ext);
+		res->add_literal(opcode);
+		res->add_id(x);
+		impl.add(res);
+		return res->id;
+	}
+
+	spv::Id s15(spv::Id v)
+	{
+		spv::Id drop = u32(0);
+		for (unsigned i = 0; i < 14; i++)
+		{
+			uint32_t mask = (1u << (14u - i)) - 1u;
+			spv::Id term;
+			if (i == 0)
+			{
+				spv::Id bit = binop(spv::OpBitwiseAnd, uint_type, v, u32(1));
+				spv::Id masked = binop(spv::OpBitwiseAnd, uint_type, v, u32(mask));
+				term = binop(spv::OpIMul, uint_type, bit, masked);
+			}
+			else
+			{
+				spv::Id shifted = binop(spv::OpShiftRightLogical, uint_type, v, u32(i));
+				spv::Id bit = binop(spv::OpBitwiseAnd, uint_type, shifted, u32(1));
+				spv::Id masked = binop(spv::OpBitwiseAnd, uint_type, v, u32(mask));
+				spv::Id shl = binop(spv::OpShiftLeftLogical, uint_type, masked, u32(i));
+				term = binop(spv::OpIMul, uint_type, bit, shl);
+			}
+			drop = binop(spv::OpIAdd, uint_type, drop, term);
+		}
+		spv::Id sq = binop(spv::OpIMul, uint_type, v, v);
+		spv::Id diff = binop(spv::OpISub, uint_type, sq, drop);
+		return binop(spv::OpShiftRightLogical, uint_type, diff, u32(15));
+	}
+};
+
+spv::Id make_const_u32_table(Converter::Impl &impl, const char *name, const uint32_t *values, size_t count)
+{
+	auto &builder = impl.builder();
+	spv::Id elem_type = builder.makeUintType(32);
+	spv::Id array_type = builder.makeArrayType(elem_type, builder.makeUintConstant((uint32_t)count), 0);
+	Vector<spv::Id> elems(count);
+	for (size_t i = 0; i < count; i++)
+		elems[i] = builder.makeUintConstant(values[i]);
+	spv::Id init = builder.makeCompositeConstant(array_type, elems);
+	return impl.create_variable_with_initializer(spv::StorageClassPrivate, array_type, init, name);
+}
+
+spv::Id make_const_u64_table(Converter::Impl &impl, const char *name, const uint64_t *values, size_t count)
+{
+	auto &builder = impl.builder();
+	spv::Id elem_type = builder.makeUintType(64);
+	spv::Id array_type = builder.makeArrayType(elem_type, builder.makeUintConstant((uint32_t)count), 0);
+	Vector<spv::Id> elems(count);
+	for (size_t i = 0; i < count; i++)
+		elems[i] = builder.makeUint64Constant(values[i]);
+	spv::Id init = builder.makeCompositeConstant(array_type, elems);
+	return impl.create_variable_with_initializer(spv::StorageClassPrivate, array_type, init, name);
+}
+
+spv::Id load_const_table_elem(Converter::Impl &impl, spv::Id table_var, spv::Id elem_type, spv::Id index)
+{
+	auto &builder = impl.builder();
+	Operation *chain = impl.allocate(spv::OpAccessChain,
+	                                 builder.makePointer(spv::StorageClassPrivate, elem_type));
+	chain->add_ids({ table_var, index });
+	impl.add(chain);
+	Operation *load = impl.allocate(spv::OpLoad, elem_type);
+	load->add_id(chain->id);
+	impl.add(load);
+	return load->id;
+}
+} // namespace
+
 bool emit_dxil_asin_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
 {
 	// Inline sequence matching CUDA libdevice __nv_asinf / native NVIDIA D3D12 Asin.
@@ -688,6 +825,222 @@ bool emit_dxil_cosh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	spv::Id f18 = op.fma(f15, op.fconst(0x40000000u), f17);
 	spv::Id p2 = op.cmp(spv::OpFOrdGreaterThanEqual, t, op.fconst(0x42b40000u));
 	op.select_result(instruction, p2, op.fconst(0x7f800000u), f18);
+	return true;
+}
+
+bool emit_dxil_tanh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+{
+	// Bit-exact inline MUFU.TANH emulation (51-row table, 64-bit integer datapath).
+	// Source: driver-lab/stress/castq/i32/nvt/tanh_nv.comp (verified bit-exact on RTX 2080 Ti
+	// and RTX 4060 over all 2^32 inputs). DXIL input is f32: bitcast to uint32 first.
+	// GLSL (tables TANH_BASE/K/Q/A/B/C and verified tanh_nv(s15)):
+	// uint s15(uint v) {
+	//     uint drop = 0u;
+	//     drop += (v & 1u) * (v & 0x3fffu);
+	//     drop += ((v >> 1u) & 1u) * ((v & 0x1fffu) << 1u);
+	//     drop += ((v >> 2u) & 1u) * ((v & 0xfffu) << 2u);
+	//     drop += ((v >> 3u) & 1u) * ((v & 0x7ffu) << 3u);
+	//     drop += ((v >> 4u) & 1u) * ((v & 0x3ffu) << 4u);
+	//     drop += ((v >> 5u) & 1u) * ((v & 0x1ffu) << 5u);
+	//     drop += ((v >> 6u) & 1u) * ((v & 0xffu) << 6u);
+	//     drop += ((v >> 7u) & 1u) * ((v & 0x7fu) << 7u);
+	//     drop += ((v >> 8u) & 1u) * ((v & 0x3fu) << 8u);
+	//     drop += ((v >> 9u) & 1u) * ((v & 0x1fu) << 9u);
+	//     drop += ((v >> 10u) & 1u) * ((v & 0xfu) << 10u);
+	//     drop += ((v >> 11u) & 1u) * ((v & 0x7u) << 11u);
+	//     drop += ((v >> 12u) & 1u) * ((v & 0x3u) << 12u);
+	//     drop += ((v >> 13u) & 1u) * ((v & 0x1u) << 13u);
+	//     return (v * v - drop) >> 15u;
+	// }
+	//
+	// uint tanh_nv(uint u) {
+	//     uint sign_bits = u & 0x80000000u;
+	//     uint a = u & 0x7fffffffu;
+	//     bool is_nan = a > 0x7f800000u;
+	//     bool is_tiny = a <= 0x3b800000u;
+	//     bool is_big = a >= 0x41000000u;
+	//     uint av = (is_nan || is_tiny || is_big) ? 0x3f800000u : a;
+	//     int e = int(av >> 23u) - 127;
+	//     uint m = av & 0x7fffffu;
+	//     uint k = TANH_K[uint(e + 8)];
+	//     uint seg = m >> (23u - k);
+	//     uint r = 23u - k - 17u;
+	//     uint l = (m >> r) & 0x1ffffu;
+	//     uint row = TANH_BASE[uint(e + 8)] + seg;
+	//     uint q = TANH_Q[row];
+	//     uint shift = uint(int(q) + e - 23);
+	//     uint64_t wq = uint64_t(0x800000u | (m & ~((1u << r) - 1u))) << shift;
+	//     uint64_t d = TANH_C[row] + TANH_B[row] * uint64_t(l) + TANH_A[row] * uint64_t(s15(l >> 2u));
+	//     uint64_t y = wq - d;
+	//     uint ylo = uint(y);
+	//     uint yhi = uint(y >> 32u);
+	//     int p = (yhi != 0u) ? (32 + findMSB(yhi)) : findMSB(ylo);
+	//     uint mant = uint(y >> uint(p - 23)) & 0x7fffffu;
+	//     uint ex = uint(p - int(q) + 127);
+	//     uint res = sign_bits | (ex << 23u) | mant;
+	//     res = (is_big && !is_nan) ? (sign_bits | 0x3f800000u) : res;
+	//     res = is_tiny ? u : res;
+	//     res = is_nan ? 0x7fffffffu : res;
+	//     return res;
+	// }
+	//
+	// Only f32 gets this path; half/double keep GLSL.std.450 Tanh.
+	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+		return emit_dxil_std450_unary_instruction(GLSLstd450Tanh, impl, instruction);
+
+	spv::Id float_type = impl.get_type_id(instruction->getType());
+	spv::Id a_float = impl.get_id_for_value(instruction->getOperand(1));
+	NVTanhOps op(impl, float_type);
+
+	static const uint32_t TANH_NV_BASE[11] = {
+		0u, 1u, 2u, 3u, 5u, 7u, 11u, 15u,
+		19u, 27u, 43u,
+	};
+	static const uint32_t TANH_NV_K[11] = {
+		0u, 0u, 0u, 1u, 1u, 2u, 2u, 2u,
+		3u, 4u, 3u,
+	};
+	static const uint32_t TANH_NV_Q[51] = {
+		38u, 38u, 37u, 37u, 38u, 36u, 35u, 37u,
+		36u, 36u, 37u, 36u, 34u, 37u, 37u, 36u,
+		35u, 36u, 36u, 36u, 36u, 36u, 37u, 36u,
+		35u, 36u, 36u, 38u, 38u, 38u, 38u, 38u,
+		41u, 39u, 41u, 38u, 38u, 39u, 39u, 39u,
+		39u, 37u, 39u, 37u, 37u, 37u, 37u, 35u,
+		37u, 36u, 37u,
+	};
+	static const uint64_t TANH_NV_A[51] = {
+		1ull, 6ull, 26ull, 41ull, 110ull, 159ull, 111ull, 559ull,
+		338ull, 395ull, 891ull, 2069ull, 603ull, 5372ull, 5788ull, 12324ull,
+		6288ull, 12076ull, 11086ull, 9823ull, 8478ull, 7144ull, 11846ull, 4842ull,
+		1961ull, 3144ull, 2509ull, 7973ull, 6295ull, 4949ull, 3892ull, 3047ull,
+		19104ull, 3734ull, 11680ull, 1139ull, 889ull, 1386ull, 1082ull, 842ull,
+		654ull, 127ull, 394ull, 876ull, 324ull, 116ull, 44ull, 4ull,
+		8ull, 2ull, 2ull,
+	};
+	static const uint64_t TANH_NV_B[51] = {
+		0ull, 1ull, 3ull, 15ull, 71ull, 61ull, 70ull, 502ull,
+		391ull, 560ull, 1515ull, 1950ull, 747ull, 8393ull, 11085ull, 13965ull,
+		10081ull, 26473ull, 32525ull, 38075ull, 42985ull, 47219ull, 101571ull, 53741ull,
+		28078ull, 58111ull, 59678ull, 243707ull, 247673ull, 250807ull, 253271ull, 255209ull,
+		2053812ull, 515831ull, 2070756ull, 259571ull, 260138ull, 521161ull, 521851ull, 522389ull,
+		522809ull, 130784ull, 523391ull, 523629ull, 524045ull, 524199ull, 524255ull, 131069ull,
+		524283ull, 262143ull, 524287ull,
+	};
+	static const uint64_t TANH_NV_C[51] = {
+		0ull, 32768ull, 163840ull, 1392640ull, 9404416ull, 5586944ull, 9412608ull, 88915968ull,
+		86548480ull, 148914176ull, 470548480ull, 349241344ull, 168218624ull, 2287468544ull, 3563847680ull, 2603450368ull,
+		2418900992ull, 7892205568ull, 11757125632ull, 16382656512ull, 21694283776ull, 27605303296ull, 68055302144ull, 40877555712ull,
+		24039776256ull, 55568007168ull, 63287345152ull, 284765454336ull, 316968779776ull, 349637099520ull, 382672355328ull, 415996035072ull,
+		3596369657853ull, 966547505152ull, 4137121349629ull, 551115063296ull, 585174712320ull, 1238601039872ull, 1306955841536ull, 1375391186944ull,
+		1443889250304ull, 378109059072ull, 1581021331456ull, 412408741888ull, 481070153728ull, 549768265728ull, 618479878144ull, 171799109632ull,
+		755914866688ull, 412316975104ull, 893353295872ull,
+	};
+
+	// Tables are module-scope Private constants; create them once per module, not per Htan.
+	if (!impl.tanh_nv_tables[0])
+	{
+		impl.tanh_nv_tables[0] = make_const_u32_table(impl, "TANH_BASE", TANH_NV_BASE, 11);
+		impl.tanh_nv_tables[1] = make_const_u32_table(impl, "TANH_K", TANH_NV_K, 11);
+		impl.tanh_nv_tables[2] = make_const_u32_table(impl, "TANH_Q", TANH_NV_Q, 51);
+		impl.tanh_nv_tables[3] = make_const_u64_table(impl, "TANH_A", TANH_NV_A, 51);
+		impl.tanh_nv_tables[4] = make_const_u64_table(impl, "TANH_B", TANH_NV_B, 51);
+		impl.tanh_nv_tables[5] = make_const_u64_table(impl, "TANH_C", TANH_NV_C, 51);
+	}
+	spv::Id tab_base = impl.tanh_nv_tables[0];
+	spv::Id tab_k = impl.tanh_nv_tables[1];
+	spv::Id tab_q = impl.tanh_nv_tables[2];
+	spv::Id tab_a = impl.tanh_nv_tables[3];
+	spv::Id tab_b = impl.tanh_nv_tables[4];
+	spv::Id tab_c = impl.tanh_nv_tables[5];
+
+	spv::Id u = op.unary(spv::OpBitcast, op.uint_type, a_float);
+	spv::Id sign_bits = op.binop(spv::OpBitwiseAnd, op.uint_type, u, op.u32(0x80000000u));
+	spv::Id a = op.binop(spv::OpBitwiseAnd, op.uint_type, u, op.u32(0x7fffffffu));
+	spv::Id is_nan = op.cmp(spv::OpUGreaterThan, a, op.u32(0x7f800000u));
+	spv::Id is_tiny = op.cmp(spv::OpULessThanEqual, a, op.u32(0x3b800000u));
+	spv::Id is_big = op.cmp(spv::OpUGreaterThanEqual, a, op.u32(0x41000000u));
+	spv::Id any_special = op.binop(spv::OpLogicalOr, op.bool_type,
+	                               op.binop(spv::OpLogicalOr, op.bool_type, is_nan, is_tiny), is_big);
+	spv::Id av = op.select(op.uint_type, any_special, op.u32(0x3f800000u), a);
+	spv::Id av_sh = op.binop(spv::OpShiftRightLogical, op.uint_type, av, op.u32(23));
+	spv::Id av_exp = op.unary(spv::OpBitcast, op.int_type, av_sh);
+	spv::Id e = op.binop(spv::OpISub, op.int_type, av_exp, op.i32(127));
+	spv::Id m = op.binop(spv::OpBitwiseAnd, op.uint_type, av, op.u32(0x7fffffu));
+
+	spv::Id eidx = op.unary(spv::OpBitcast, op.uint_type,
+	                        op.binop(spv::OpIAdd, op.int_type, e, op.i32(8)));
+	spv::Id k = load_const_table_elem(impl, tab_k, op.uint_type, eidx);
+	spv::Id nk = op.binop(spv::OpISub, op.uint_type, op.u32(23), k);
+	spv::Id seg = op.binop(spv::OpShiftRightLogical, op.uint_type, m, nk);
+	spv::Id r = op.binop(spv::OpISub, op.uint_type, nk, op.u32(17));
+	spv::Id l_sh = op.binop(spv::OpShiftRightLogical, op.uint_type, m, r);
+	spv::Id l = op.binop(spv::OpBitwiseAnd, op.uint_type, l_sh, op.u32(0x1ffffu));
+
+	spv::Id eidx2 = op.unary(spv::OpBitcast, op.uint_type,
+	                         op.binop(spv::OpIAdd, op.int_type, e, op.i32(8)));
+	spv::Id base = load_const_table_elem(impl, tab_base, op.uint_type, eidx2);
+	spv::Id row = op.binop(spv::OpIAdd, op.uint_type, base, seg);
+	spv::Id q = load_const_table_elem(impl, tab_q, op.uint_type, row);
+
+	spv::Id q_int = op.unary(spv::OpBitcast, op.int_type, q);
+	spv::Id shift_i = op.binop(spv::OpISub, op.int_type,
+	                           op.binop(spv::OpIAdd, op.int_type, q_int, e), op.i32(23));
+	spv::Id shift_u = op.unary(spv::OpBitcast, op.uint_type, shift_i);
+
+	spv::Id one_shl_r = op.binop(spv::OpShiftLeftLogical, op.uint_type, op.u32(1), r);
+	spv::Id low_mask = op.binop(spv::OpISub, op.uint_type, one_shl_r, op.u32(1));
+	spv::Id inv_mask = op.unary(spv::OpNot, op.uint_type, low_mask);
+	spv::Id w_masked = op.binop(spv::OpBitwiseAnd, op.uint_type, m, inv_mask);
+	spv::Id w_bits = op.binop(spv::OpBitwiseOr, op.uint_type, op.u32(0x800000u), w_masked);
+	spv::Id w_bits64 = op.unary(spv::OpUConvert, op.uint64_type, w_bits);
+	spv::Id wq = op.binop(spv::OpShiftLeftLogical, op.uint64_type, w_bits64, shift_u);
+
+	spv::Id c = load_const_table_elem(impl, tab_c, op.uint64_type, row);
+	spv::Id b_tab = load_const_table_elem(impl, tab_b, op.uint64_type, row);
+	spv::Id l64 = op.unary(spv::OpUConvert, op.uint64_type, l);
+	spv::Id bl = op.binop(spv::OpIMul, op.uint64_type, b_tab, l64);
+	spv::Id c_bl = op.binop(spv::OpIAdd, op.uint64_type, c, bl);
+	spv::Id a_tab = load_const_table_elem(impl, tab_a, op.uint64_type, row);
+	spv::Id v = op.binop(spv::OpShiftRightLogical, op.uint_type, l, op.u32(2));
+	spv::Id s15 = op.s15(v);
+	spv::Id s15_64 = op.unary(spv::OpUConvert, op.uint64_type, s15);
+	spv::Id as15 = op.binop(spv::OpIMul, op.uint64_type, a_tab, s15_64);
+	spv::Id d = op.binop(spv::OpIAdd, op.uint64_type, c_bl, as15);
+
+	spv::Id y = op.binop(spv::OpISub, op.uint64_type, wq, d);
+	spv::Id ylo = op.unary(spv::OpUConvert, op.uint_type, y);
+	spv::Id y_hi_sh = op.binop(spv::OpShiftRightLogical, op.uint64_type, y, op.u32(32));
+	spv::Id yhi = op.unary(spv::OpUConvert, op.uint_type, y_hi_sh);
+	spv::Id yhi_nz = op.cmp(spv::OpINotEqual, yhi, op.u32(0));
+	spv::Id hi_msb = op.ext_inst(GLSLstd450FindUMsb, op.int_type, yhi);
+	spv::Id hi_p = op.binop(spv::OpIAdd, op.int_type, op.i32(32), hi_msb);
+	spv::Id lo_msb = op.ext_inst(GLSLstd450FindUMsb, op.int_type, ylo);
+	spv::Id p = op.select(op.int_type, yhi_nz, hi_p, lo_msb);
+
+	spv::Id p_minus_23 = op.binop(spv::OpISub, op.int_type, p, op.i32(23));
+	spv::Id mant_sh = op.unary(spv::OpBitcast, op.uint_type, p_minus_23);
+	spv::Id y_sh = op.binop(spv::OpShiftRightLogical, op.uint64_type, y, mant_sh);
+	spv::Id y_sh_lo = op.unary(spv::OpUConvert, op.uint_type, y_sh);
+	spv::Id mant = op.binop(spv::OpBitwiseAnd, op.uint_type, y_sh_lo, op.u32(0x7fffffu));
+
+	spv::Id p_minus_q = op.binop(spv::OpISub, op.int_type, p, q_int);
+	spv::Id ex_i = op.binop(spv::OpIAdd, op.int_type, p_minus_q, op.i32(127));
+	spv::Id ex = op.unary(spv::OpBitcast, op.uint_type, ex_i);
+	spv::Id ex_sh = op.binop(spv::OpShiftLeftLogical, op.uint_type, ex, op.u32(23));
+	spv::Id res0 = op.binop(spv::OpBitwiseOr, op.uint_type, sign_bits, ex_sh);
+	spv::Id res1 = op.binop(spv::OpBitwiseOr, op.uint_type, res0, mant);
+
+	spv::Id not_nan = op.unary(spv::OpLogicalNot, op.bool_type, is_nan);
+	spv::Id big_ok = op.binop(spv::OpLogicalAnd, op.bool_type, is_big, not_nan);
+	spv::Id big_val = op.binop(spv::OpBitwiseOr, op.uint_type, sign_bits, op.u32(0x3f800000u));
+	spv::Id res2 = op.select(op.uint_type, big_ok, big_val, res1);
+	spv::Id res3 = op.select(op.uint_type, is_tiny, u, res2);
+	spv::Id res4 = op.select(op.uint_type, is_nan, op.u32(0x7fffffffu), res3);
+
+	Operation *out = impl.allocate(spv::OpBitcast, instruction, float_type);
+	out->add_id(res4);
+	impl.add(out);
 	return true;
 }
 
