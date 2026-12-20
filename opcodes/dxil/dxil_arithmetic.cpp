@@ -50,7 +50,23 @@ bool emit_fmad_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
 	auto &builder = impl.builder();
 	spv::Id result_id;
 
-	if (instruction->getMetadata("dx.precise") != nullptr)
+	if (instruction->getMetadata("dx.precise") != nullptr &&
+	    instruction->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
+	{
+		// vulpixe: native NVIDIA D3D12 executes a precise f32 mad as one fused FFMA (measured: WGSL fma() and
+		// mat*vec under DXC /Gis give fused-chain bits on a real RTX 3050). NoContraction keeps it deterministic.
+		if (!impl.glsl_std450_ext)
+			impl.glsl_std450_ext = builder.import("GLSL.std.450");
+		Operation *op = impl.allocate(spv::OpExtInst, instruction);
+		op->add_id(impl.glsl_std450_ext);
+		op->add_literal(GLSLstd450Fma);
+		for (unsigned i = 1; i < 4; i++)
+			op->add_id(impl.get_id_for_value(instruction->getOperand(i)));
+		impl.add(op);
+		builder.addDecoration(op->id, spv::DecorationNoContraction);
+		result_id = op->id;
+	}
+	else if (instruction->getMetadata("dx.precise") != nullptr)
 	{
 		// DXIL docs says to split the expression explicitly.
 		// HLSL docs says it just has to be invariant.
@@ -371,6 +387,35 @@ bool emit_saturate_instruction(Converter::Impl &impl, const llvm::CallInst *inst
 
 bool emit_dot_instruction(unsigned dimensions, Converter::Impl &impl, const llvm::CallInst *instruction)
 {
+	if (instruction->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
+	{
+		// vulpixe: native NVIDIA D3D12 computes f32 dp2/dp3/dp4 as x0*y0 followed by an FFMA chain in component
+		// order (measured bit-exact on a real RTX 3050); NVIDIA's Vulkan OpDot rounds every step instead.
+		auto &builder = impl.builder();
+		if (!impl.glsl_std450_ext)
+			impl.glsl_std450_ext = builder.import("GLSL.std.450");
+		spv::Id type_id = impl.get_type_id(instruction->getType());
+		Operation *acc = impl.allocate(spv::OpFMul, type_id);
+		acc->add_ids({ impl.get_id_for_value(instruction->getOperand(1)),
+		               impl.get_id_for_value(instruction->getOperand(1 + dimensions)) });
+		impl.add(acc);
+		builder.addDecoration(acc->id, spv::DecorationNoContraction);
+		spv::Id sum = acc->id;
+		for (unsigned i = 1; i < dimensions; i++)
+		{
+			Operation *f = (i + 1 == dimensions) ? impl.allocate(spv::OpExtInst, instruction)
+			                                     : impl.allocate(spv::OpExtInst, type_id);
+			f->add_id(impl.glsl_std450_ext);
+			f->add_literal(GLSLstd450Fma);
+			f->add_ids({ impl.get_id_for_value(instruction->getOperand(1 + i)),
+			             impl.get_id_for_value(instruction->getOperand(1 + i + dimensions)), sum });
+			impl.add(f);
+			builder.addDecoration(f->id, spv::DecorationNoContraction);
+			sum = f->id;
+		}
+		return true;
+	}
+
 	Operation *op = impl.allocate(spv::OpDot, instruction);
 
 	spv::Id vec0_args[4] = {};
