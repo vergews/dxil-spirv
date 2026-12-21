@@ -6286,6 +6286,10 @@ void Converter::Impl::set_option(const OptionBase &cap)
 		options.arithmetic_relaxed_precision = static_cast<const OptionArithmeticRelaxedPrecision &>(cap).enabled;
 		break;
 
+	case Option::VulpixeMathNV:
+		options.vulpixe_math_nv = static_cast<const OptionVulpixeMathNV &>(cap).enabled;
+		break;
+
 	default:
 		break;
 	}

@@ -238,6 +238,7 @@ enum class Option : uint32_t
 	BarycentricKHR = 21,
 	RobustPhysicalCBVLoad = 22,
 	ArithmeticRelaxedPrecision = 23,
+	VulpixeMathNV = 24,
 	Count
 };
 
@@ -488,6 +489,20 @@ struct OptionArithmeticRelaxedPrecision : OptionBase
 {
 	OptionArithmeticRelaxedPrecision()
 		: OptionBase(Option::ArithmeticRelaxedPrecision)
+	{
+	}
+
+	bool enabled = false;
+};
+
+// Vulpixe: emit the float32 math that native NVIDIA D3D12 produces, measured bit-exact on a real RTX 3050: Atan
+// (emit_dxil_atan_nv_instruction), precise FMad as one fused FMA and Dot as an FMA chain (emit_fmad_instruction,
+// emit_dot_instruction), Asin/Acos/Hsin/Hcos (CUDA libdevice sequences) and Htan (MUFU.TANH emulation). Set it only
+// when the client presents an NVIDIA adapter. Off: upstream lowering, i.e. the server driver's own math.
+struct OptionVulpixeMathNV : OptionBase
+{
+	OptionVulpixeMathNV()
+		: OptionBase(Option::VulpixeMathNV)
 	{
 	}
 

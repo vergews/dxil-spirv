@@ -525,6 +525,7 @@ struct Converter::Impl
 		bool khr_barycentrics_enabled = false;
 		bool robust_physical_cbv = false;
 		bool arithmetic_relaxed_precision = false;
+		bool vulpixe_math_nv = false;
 	} options;
 
 	struct BindlessInfo

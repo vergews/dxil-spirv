@@ -350,6 +350,7 @@ typedef enum dxil_spv_option
 	DXIL_SPV_OPTION_BARYCENTRIC_KHR = 21,
 	DXIL_SPV_OPTION_ROBUST_PHYSICAL_CBV_LOAD = 22,
 	DXIL_SPV_OPTION_ARITHMETIC_RELAXED_PRECISION = 23,
+	DXIL_SPV_OPTION_VULPIXE_MATH_NV = 24,
 	DXIL_SPV_OPTION_INT_MAX = 0x7fffffff
 } dxil_spv_option;
 
@@ -511,6 +512,13 @@ typedef struct dxil_spv_option_barycentric_khr
 	dxil_spv_option_base base;
 	dxil_spv_bool supported;
 } dxil_spv_option_barycentric_khr;
+
+/* Vulpixe: float32 math as native NVIDIA D3D12 (atan, precise mad/dot, asin/acos/sinh/cosh, tanh); off: upstream lowering */
+typedef struct dxil_spv_option_vulpixe_math_nv
+{
+	dxil_spv_option_base base;
+	dxil_spv_bool enabled;
+} dxil_spv_option_vulpixe_math_nv;
 
 typedef struct dxil_spv_option_robust_physical_cbv_load
 {

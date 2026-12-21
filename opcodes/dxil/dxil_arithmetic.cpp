@@ -50,7 +50,7 @@ bool emit_fmad_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
 	auto &builder = impl.builder();
 	spv::Id result_id;
 
-	if (instruction->getMetadata("dx.precise") != nullptr &&
+	if (impl.options.vulpixe_math_nv && instruction->getMetadata("dx.precise") != nullptr &&
 	    instruction->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
 	{
 		// vulpixe: native NVIDIA D3D12 executes a precise f32 mad as one fused FFMA (measured: WGSL fma() and
@@ -227,8 +227,9 @@ bool emit_dxil_atan_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	// Inline sequence matching native NVIDIA D3D12 atanf bits on all 4096 reference inputs
 	// and the 65536-input full-range set. Source: driver-lab/stress/castq/atan/RESULTS.md
 	// and shaders/fuel_atan.comp (CUDA libdevice __nv_atanf core + FastTwoSum pi/2).
-	// Only f32 gets this path; half/double keep GLSL.std.450 Atan.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	// Only f32 gets this path; half/double keep GLSL.std.450 Atan. Only when the caller asks for it
+	// (OptionVulpixeMathNV: the client presents an NVIDIA adapter); otherwise the server driver's atan.
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Atan, impl, instruction);
 
 	auto &builder = impl.builder();
@@ -619,7 +620,7 @@ bool emit_dxil_asin_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	//   p4 = (f21 == f21); f22 = bits(f21) | sign(a); f23 = p4 ? f22 : f21;
 	//   result = (bits(t) < 0x00800000) ? a : f23;
 	// Only f32 gets this path; half/double keep GLSL.std.450 Asin.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Asin, impl, instruction);
 
 	spv::Id float_type = impl.get_type_id(instruction->getType());
@@ -680,7 +681,7 @@ bool emit_dxil_acos_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	//   fS = fma_hi + f21; fZ = fS - fma_hi; fE = f21 - fZ; fT = fE + fma_lo; f23 = fS + fT;
 	//   p4 = a > 0.56; f24 = p4 ? f19 : f23; f25 = f24 + f24; result = p3 ? f25 : f24;
 	// Only f32 gets this path; half/double keep GLSL.std.450 Acos.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Acos, impl, instruction);
 
 	spv::Id float_type = impl.get_type_id(instruction->getType());
@@ -743,7 +744,7 @@ bool emit_dxil_sinh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	//          f23 = (t >= 90) ? inf : f22; result = bits(f23) | sign(a);
 	//   result = small ? small_result : big_result;
 	// Only f32 gets this path; half/double keep GLSL.std.450 Sinh.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Sinh, impl, instruction);
 
 	spv::Id float_type = impl.get_type_id(instruction->getType());
@@ -800,7 +801,7 @@ bool emit_dxil_cosh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	//   f17 = 0.125/f15; f18 = fma(f15, 2, f17);
 	//   result = (t >= 90) ? inf : f18;
 	// Only f32 gets this path; half/double keep GLSL.std.450 Cosh.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Cosh, impl, instruction);
 
 	spv::Id float_type = impl.get_type_id(instruction->getType());
@@ -885,7 +886,7 @@ bool emit_dxil_tanh_nv_instruction(Converter::Impl &impl, const llvm::CallInst *
 	// }
 	//
 	// Only f32 gets this path; half/double keep GLSL.std.450 Tanh.
-	if (instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
+	if (!impl.options.vulpixe_math_nv || instruction->getType()->getTypeID() != llvm::Type::TypeID::FloatTyID)
 		return emit_dxil_std450_unary_instruction(GLSLstd450Tanh, impl, instruction);
 
 	spv::Id float_type = impl.get_type_id(instruction->getType());
@@ -1103,7 +1104,7 @@ bool emit_saturate_instruction(Converter::Impl &impl, const llvm::CallInst *inst
 
 bool emit_dot_instruction(unsigned dimensions, Converter::Impl &impl, const llvm::CallInst *instruction)
 {
-	if (instruction->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
+	if (impl.options.vulpixe_math_nv && instruction->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
 	{
 		// vulpixe: native NVIDIA D3D12 computes f32 dp2/dp3/dp4 as x0*y0 followed by an FFMA chain in component
 		// order (measured bit-exact on a real RTX 3050); NVIDIA's Vulkan OpDot rounds every step instead.
